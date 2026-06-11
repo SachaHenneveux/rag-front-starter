@@ -43,6 +43,10 @@ function defaultBaseUrl(): string {
   return process.env.NEXT_PUBLIC_RAG_API_URL ?? "/api/rag";
 }
 
+function defaultApiKey(): string {
+  return process.env.NEXT_PUBLIC_RAG_API_KEY ?? "";
+}
+
 /**
  * Typed client for the hennrag REST API.
  *
@@ -50,12 +54,18 @@ function defaultBaseUrl(): string {
  * go through the Next.js rewrite proxy (`/api/rag`, see next.config.ts),
  * which avoids CORS in local development.
  *
+ * When `NEXT_PUBLIC_RAG_API_KEY` is set, every request includes the
+ * `X-API-Key` header required by the server's optional auth layer.
+ *
  * @example
  * const client = new RagClient();
  * const answer = await client.ask("What does the contract say?");
  */
 export class RagClient {
-  constructor(private readonly baseUrl: string = defaultBaseUrl()) {}
+  constructor(
+    private readonly baseUrl: string = defaultBaseUrl(),
+    private readonly apiKey: string = defaultApiKey(),
+  ) {}
 
   /** Server liveness and version. */
   health(): Promise<Health> {
@@ -196,7 +206,7 @@ export class RagClient {
     try {
       response = await fetch(`${this.baseUrl}${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...this.authHeaders() },
         body: JSON.stringify(payload),
       });
     } catch {
@@ -236,10 +246,17 @@ export class RagClient {
     }
   }
 
+  private authHeaders(): Record<string, string> {
+    return this.apiKey ? { "X-API-Key": this.apiKey } : {};
+  }
+
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     let response: Response;
     try {
-      response = await fetch(`${this.baseUrl}${path}`, init);
+      response = await fetch(`${this.baseUrl}${path}`, {
+        ...init,
+        headers: { ...this.authHeaders(), ...init?.headers },
+      });
     } catch {
       throw new ApiError(0, "API unreachable — is the RAG server running?");
     }

@@ -13,6 +13,10 @@ export default function ChatPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  function patchLastTurn(patch: (turn: Turn) => Turn) {
+    setTurns((prev) => [...prev.slice(0, -1), patch(prev[prev.length - 1])]);
+  }
+
   async function send(event: FormEvent) {
     event.preventDefault();
     const question = input.trim();
@@ -27,22 +31,35 @@ export default function ChatPage() {
     setError(null);
     setLoading(true);
 
+    let answering = false;
     try {
-      const answer = await ragClient.chat(question, history);
-      setTurns((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: answer.text,
-          sources: answer.sources,
-          usage: answer.usage,
-          model: answer.model,
-        },
-      ]);
+      for await (const chunk of ragClient.chatStream(question, history)) {
+        if (chunk.type === "sources") {
+          setTurns((prev) => [
+            ...prev,
+            { role: "assistant", content: "", sources: chunk.sources },
+          ]);
+          answering = true;
+          setLoading(false);
+        } else if (chunk.type === "delta") {
+          patchLastTurn((turn) => ({
+            ...turn,
+            content: turn.content + chunk.text,
+          }));
+        } else {
+          patchLastTurn((turn) => ({
+            ...turn,
+            model: chunk.model,
+            usage: chunk.usage,
+          }));
+        }
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Erreur inattendue");
-      setTurns((prev) => prev.slice(0, -1));
-      setInput(question);
+      if (!answering) {
+        setTurns((prev) => prev.slice(0, -1));
+        setInput(question);
+      }
     } finally {
       setLoading(false);
     }

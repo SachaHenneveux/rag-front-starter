@@ -6,10 +6,22 @@ import type {
   FieldFilter,
   Health,
   IndexResponse,
+  QueryUsage,
   RAGConfig,
   SearchResponse,
+  Source,
   Stats,
 } from "@/lib/types";
+
+/**
+ * One event of the `/ask/stream` and `/chat/stream` SSE protocol:
+ * `sources` arrives first (so the UI can render citations immediately),
+ * then incremental `delta` fragments, then a final `done` with usage.
+ */
+export type StreamEvent =
+  | { type: "sources"; sources: Source[] }
+  | { type: "delta"; text: string }
+  | { type: "done"; model: string; usage: QueryUsage };
 
 /**
  * Error raised for any non-OK API response or network failure.
@@ -76,6 +88,36 @@ export class RagClient {
     filters: FieldFilter[] = [],
   ): Promise<AskResponse> {
     return this.postJson<AskResponse>("/chat", { question, history, filters });
+  }
+
+  /**
+   * Streaming variant of `ask`: yields `sources`, then `delta` fragments,
+   * then a final `done` event.
+   *
+   * @param question - The user question
+   * @param filters - Optional metadata constraints on retrieval
+   */
+  askStream(
+    question: string,
+    filters: FieldFilter[] = [],
+  ): AsyncGenerator<StreamEvent> {
+    return this.streamEvents("/ask/stream", { question, filters });
+  }
+
+  /**
+   * Streaming variant of `chat`: yields `sources`, then `delta` fragments,
+   * then a final `done` event.
+   *
+   * @param question - The follow-up question
+   * @param history - Prior conversation turns
+   * @param filters - Optional metadata constraints on retrieval
+   */
+  chatStream(
+    question: string,
+    history: ChatMessage[] = [],
+    filters: FieldFilter[] = [],
+  ): AsyncGenerator<StreamEvent> {
+    return this.streamEvents("/chat/stream", { question, history, filters });
   }
 
   /**
@@ -146,6 +188,54 @@ export class RagClient {
     });
   }
 
+  private async *streamEvents(
+    path: string,
+    payload: unknown,
+  ): AsyncGenerator<StreamEvent> {
+    let response: Response;
+    try {
+      response = await fetch(`${this.baseUrl}${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      throw new ApiError(0, "API unreachable — is the RAG server running?");
+    }
+    if (!response.ok) {
+      const body = (await response.json().catch(() => null)) as {
+        detail?: unknown;
+      } | null;
+      const detail =
+        typeof body?.detail === "string" ? body.detail : response.statusText;
+      throw new ApiError(response.status, detail);
+    }
+    if (!response.body) {
+      throw new ApiError(0, "Streaming not supported by this environment");
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let separator = buffer.indexOf("\n\n");
+        while (separator !== -1) {
+          const block = buffer.slice(0, separator);
+          buffer = buffer.slice(separator + 2);
+          const event = parseSseBlock(block);
+          if (event) yield event;
+          separator = buffer.indexOf("\n\n");
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     let response: Response;
     try {
@@ -170,6 +260,33 @@ export class RagClient {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+  }
+}
+
+function parseSseBlock(block: string): StreamEvent | null {
+  const lines = block.split("\n");
+  const eventLine = lines.find((line) => line.startsWith("event: "));
+  const dataLine = lines.find((line) => line.startsWith("data: "));
+  if (!eventLine || !dataLine) return null;
+
+  const name = eventLine.slice("event: ".length).trim();
+  const data = JSON.parse(dataLine.slice("data: ".length)) as Record<
+    string,
+    unknown
+  >;
+  switch (name) {
+    case "sources":
+      return { type: "sources", sources: data.sources as Source[] };
+    case "delta":
+      return { type: "delta", text: data.text as string };
+    case "done":
+      return {
+        type: "done",
+        model: data.model as string,
+        usage: data.usage as QueryUsage,
+      };
+    default:
+      return null;
   }
 }
 

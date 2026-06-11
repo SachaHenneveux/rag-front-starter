@@ -1,3 +1,10 @@
+import {
+  type ApiContext,
+  type StreamEvent,
+  apiRequest,
+  postJson,
+  streamSse,
+} from "@/lib/http";
 import type {
   AskResponse,
   ChatMessage,
@@ -6,38 +13,13 @@ import type {
   FieldFilter,
   Health,
   IndexResponse,
-  QueryUsage,
   RAGConfig,
   SearchResponse,
-  Source,
   Stats,
 } from "@/lib/types";
 
-/**
- * One event of the `/ask/stream` and `/chat/stream` SSE protocol:
- * `sources` arrives first (so the UI can render citations immediately),
- * then incremental `delta` fragments, then a final `done` with usage.
- */
-export type StreamEvent =
-  | { type: "sources"; sources: Source[] }
-  | { type: "delta"; text: string }
-  | { type: "done"; model: string; usage: QueryUsage };
-
-/**
- * Error raised for any non-OK API response or network failure.
- *
- * `status` is the HTTP status code (0 when the API is unreachable) and
- * `message` carries the server-provided detail when available.
- */
-export class ApiError extends Error {
-  constructor(
-    public readonly status: number,
-    message: string,
-  ) {
-    super(message);
-    this.name = "ApiError";
-  }
-}
+export { ApiError } from "@/lib/http";
+export type { StreamEvent } from "@/lib/http";
 
 function defaultBaseUrl(): string {
   return process.env.NEXT_PUBLIC_RAG_API_URL ?? "/api/rag";
@@ -62,14 +44,18 @@ function defaultApiKey(): string {
  * const answer = await client.ask("What does the contract say?");
  */
 export class RagClient {
+  private readonly ctx: ApiContext;
+
   constructor(
-    private readonly baseUrl: string = defaultBaseUrl(),
-    private readonly apiKey: string = defaultApiKey(),
-  ) {}
+    baseUrl: string = defaultBaseUrl(),
+    apiKey: string = defaultApiKey(),
+  ) {
+    this.ctx = { baseUrl, apiKey };
+  }
 
   /** Server liveness and version. */
   health(): Promise<Health> {
-    return this.request<Health>("/health");
+    return apiRequest<Health>(this.ctx, "/health");
   }
 
   /**
@@ -79,7 +65,7 @@ export class RagClient {
    * @param filters - Optional metadata constraints on retrieval
    */
   ask(question: string, filters: FieldFilter[] = []): Promise<AskResponse> {
-    return this.postJson<AskResponse>("/ask", { question, filters });
+    return postJson<AskResponse>(this.ctx, "/ask", { question, filters });
   }
 
   /**
@@ -97,7 +83,11 @@ export class RagClient {
     history: ChatMessage[] = [],
     filters: FieldFilter[] = [],
   ): Promise<AskResponse> {
-    return this.postJson<AskResponse>("/chat", { question, history, filters });
+    return postJson<AskResponse>(this.ctx, "/chat", {
+      question,
+      history,
+      filters,
+    });
   }
 
   /**
@@ -111,7 +101,7 @@ export class RagClient {
     question: string,
     filters: FieldFilter[] = [],
   ): AsyncGenerator<StreamEvent> {
-    return this.streamEvents("/ask/stream", { question, filters });
+    return streamSse(this.ctx, "/ask/stream", { question, filters });
   }
 
   /**
@@ -127,7 +117,7 @@ export class RagClient {
     history: ChatMessage[] = [],
     filters: FieldFilter[] = [],
   ): AsyncGenerator<StreamEvent> {
-    return this.streamEvents("/chat/stream", { question, history, filters });
+    return streamSse(this.ctx, "/chat/stream", { question, history, filters });
   }
 
   /**
@@ -137,7 +127,7 @@ export class RagClient {
    * @param filters - Optional metadata constraints
    */
   search(query: string, filters: FieldFilter[] = []): Promise<SearchResponse> {
-    return this.postJson<SearchResponse>("/search", { query, filters });
+    return postJson<SearchResponse>(this.ctx, "/search", { query, filters });
   }
 
   /**
@@ -146,7 +136,7 @@ export class RagClient {
    * @param path - Server-side path to index
    */
   indexPath(path: string): Promise<IndexResponse> {
-    return this.postJson<IndexResponse>("/index", { path });
+    return postJson<IndexResponse>(this.ctx, "/index", { path });
   }
 
   /**
@@ -157,7 +147,7 @@ export class RagClient {
   uploadDocument(file: File): Promise<IndexResponse> {
     const form = new FormData();
     form.append("file", file);
-    return this.request<IndexResponse>("/documents", {
+    return apiRequest<IndexResponse>(this.ctx, "/documents", {
       method: "POST",
       body: form,
     });
@@ -170,19 +160,19 @@ export class RagClient {
    */
   deleteDocument(source: string): Promise<DeleteResponse> {
     const params = new URLSearchParams({ source });
-    return this.request<DeleteResponse>(`/documents?${params}`, {
+    return apiRequest<DeleteResponse>(this.ctx, `/documents?${params}`, {
       method: "DELETE",
     });
   }
 
   /** Index statistics: chunk count, sources, collection, models. */
   stats(): Promise<Stats> {
-    return this.request<Stats>("/stats");
+    return apiRequest<Stats>(this.ctx, "/stats");
   }
 
   /** The non-secret part of the server configuration. */
   getConfig(): Promise<RAGConfig> {
-    return this.request<RAGConfig>("/config");
+    return apiRequest<RAGConfig>(this.ctx, "/config");
   }
 
   /**
@@ -191,119 +181,7 @@ export class RagClient {
    * @param update - Only the fields to change
    */
   patchConfig(update: ConfigUpdate): Promise<RAGConfig> {
-    return this.request<RAGConfig>("/config", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(update),
-    });
-  }
-
-  private async *streamEvents(
-    path: string,
-    payload: unknown,
-  ): AsyncGenerator<StreamEvent> {
-    let response: Response;
-    try {
-      response = await fetch(`${this.baseUrl}${path}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...this.authHeaders() },
-        body: JSON.stringify(payload),
-      });
-    } catch {
-      throw new ApiError(0, "API unreachable — is the RAG server running?");
-    }
-    if (!response.ok) {
-      const body = (await response.json().catch(() => null)) as {
-        detail?: unknown;
-      } | null;
-      const detail =
-        typeof body?.detail === "string" ? body.detail : response.statusText;
-      throw new ApiError(response.status, detail);
-    }
-    if (!response.body) {
-      throw new ApiError(0, "Streaming not supported by this environment");
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let separator = buffer.indexOf("\n\n");
-        while (separator !== -1) {
-          const block = buffer.slice(0, separator);
-          buffer = buffer.slice(separator + 2);
-          const event = parseSseBlock(block);
-          if (event) yield event;
-          separator = buffer.indexOf("\n\n");
-        }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-
-  private authHeaders(): Record<string, string> {
-    return this.apiKey ? { "X-API-Key": this.apiKey } : {};
-  }
-
-  private async request<T>(path: string, init?: RequestInit): Promise<T> {
-    let response: Response;
-    try {
-      response = await fetch(`${this.baseUrl}${path}`, {
-        ...init,
-        headers: { ...this.authHeaders(), ...init?.headers },
-      });
-    } catch {
-      throw new ApiError(0, "API unreachable — is the RAG server running?");
-    }
-    if (!response.ok) {
-      const body = (await response.json().catch(() => null)) as {
-        detail?: unknown;
-      } | null;
-      const detail =
-        typeof body?.detail === "string" ? body.detail : response.statusText;
-      throw new ApiError(response.status, detail);
-    }
-    return (await response.json()) as T;
-  }
-
-  private postJson<T>(path: string, payload: unknown): Promise<T> {
-    return this.request<T>(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-  }
-}
-
-function parseSseBlock(block: string): StreamEvent | null {
-  const lines = block.split("\n");
-  const eventLine = lines.find((line) => line.startsWith("event: "));
-  const dataLine = lines.find((line) => line.startsWith("data: "));
-  if (!eventLine || !dataLine) return null;
-
-  const name = eventLine.slice("event: ".length).trim();
-  const data = JSON.parse(dataLine.slice("data: ".length)) as Record<
-    string,
-    unknown
-  >;
-  switch (name) {
-    case "sources":
-      return { type: "sources", sources: data.sources as Source[] };
-    case "delta":
-      return { type: "delta", text: data.text as string };
-    case "done":
-      return {
-        type: "done",
-        model: data.model as string,
-        usage: data.usage as QueryUsage,
-      };
-    default:
-      return null;
+    return postJson<RAGConfig>(this.ctx, "/config", update, "PATCH");
   }
 }
 

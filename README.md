@@ -1,9 +1,20 @@
 # rag-front-starter
 
 Next.js starter UI for a deployed [hennrag](https://github.com/SachaHenneveux/rag) API:
-chat with cited sources, document upload/indexing, runtime settings.
+chat with cited sources and persisted conversations, document upload/indexing,
+runtime settings.
 
 Per-client work is clone + rebrand, not rebuild.
+
+```
+front ──► rag-chat-backend (conversations, Postgres) ──► hennrag API (stateless)
+  └────────────────────────────────────────────────────────┘
+              documents / settings calls go direct
+```
+
+The chat page talks to [rag-chat-backend](../rag-chat-backend), which stores
+conversations and forwards each question to the RAG server with the history.
+The Documents and Settings pages call the hennrag API directly.
 
 ## Run it
 
@@ -20,8 +31,12 @@ RAG_API_URL=https://rag.client.com npm run dev          # server-side proxy (rec
 NEXT_PUBLIC_RAG_API_URL=https://rag.client.com npm run build   # direct calls from the browser
 ```
 
-`NEXT_PUBLIC_RAG_API_URL` bypasses the proxy: the API must then allow CORS
-from the app's origin.
+The chat backend is proxied the same way (`/api/chat`): point it elsewhere
+with `CHAT_API_URL` (server-side proxy) or `NEXT_PUBLIC_CHAT_API_URL`
+(direct). Start it with `docker compose up` in its repo.
+
+`NEXT_PUBLIC_*_URL` variables bypass the proxy: the APIs must then allow
+CORS from the app's origin.
 
 ## Rebrand for a client
 
@@ -39,8 +54,10 @@ is defined in `src/app/globals.css` if a deeper restyle is needed.
 ```
 src/
 ├── lib/
-│   ├── rag-client.ts      # typed API client — ALL API calls go through it
-│   ├── types.ts           # mirrors the API's pydantic schemas (see header)
+│   ├── http.ts            # shared ApiError + JSON/SSE request helpers
+│   ├── rag-client.ts      # typed hennrag client (documents, settings, search)
+│   ├── chat-client.ts     # typed rag-chat-backend client (conversations)
+│   ├── types.ts           # mirrors both APIs' pydantic schemas (see headers)
 │   └── theme.ts           # per-client branding
 ├── components/
 │   ├── chat/              # ChatMessages, MessageBubble, SourcesPanel, SourceCard, UsageBadge

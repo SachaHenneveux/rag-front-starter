@@ -80,6 +80,30 @@ export interface DeleteResponse {
   deleted: string;
 }
 
+// Chat backend (rag-chat-backend) types.
+// Source of truth: src/ragchat/schemas.py in the backend repository.
+
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StoredMessage {
+  id: number;
+  role: Role;
+  content: string;
+  sources: Source[] | null;
+  model: string | null;
+  usage: QueryUsage | null;
+  created_at: string;
+}
+
+export interface ConversationDetail extends ConversationSummary {
+  messages: StoredMessage[];
+}
+
 export type RetrievalMode = "hybrid" | "dense" | "sparse";
 export type QueryTransform = "none" | "multi_query" | "hyde";
 
